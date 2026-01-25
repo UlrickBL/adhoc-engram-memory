@@ -1,71 +1,50 @@
-import torch
 from datasets import load_dataset
-from transformers import (
-    AutoTokenizer,
-    Trainer,
-    TrainingArguments,
-)
-
-from model import MonadWithEngram
+from transformers import Trainer, TrainingArguments
 
 model_name = "PleIAs/Monad"
-output_dir = "./monad_engram_ntp"
 
-tokenizer = AutoTokenizer.from_pretrained(model_name)
-if tokenizer.pad_token is None:
-    tokenizer.pad_token = tokenizer.eos_token
-
-model = MonadWithEngram.from_pretrained_with_base(
-    model_name,
-    torch_dtype=torch.bfloat16 if torch.cuda.is_available() else torch.float32,
-    device_map="auto",
+model = add_engram_to_llama(
+    model_name=model_name,
+    target_layers=(2, 6),
 )
 
-for p in model.parameters():
-    p.requires_grad = False
+freeze_except_engram_and_attention(
+    model,
+    target_layers=(2, 6),
+)
 
-# TODO : ig it is better to unfreeze at least attentions layers too for those 2 layers
-for p in model.engram_l2.parameters():
-    p.requires_grad = True
-for p in model.engram_l6.parameters():
-    p.requires_grad = True
+model.train()
 
-def tokenize(example):
-    out = tokenizer(
-        example["text"],
-        truncation=True,
-        max_length=1024,
-        padding="max_length",
-    )
-    out["labels"] = out["input_ids"].copy()
-    return out
+tokenizer = AutoTokenizer.from_pretrained("PleIAs/Monad")
+qwen_tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3-0.6B")
 
-dataset = load_dataset("wikitext", "wikitext-103-raw-v1")
-train_ds = dataset["train"].map(tokenize, batched=True, remove_columns=["text"])
-eval_ds = dataset["validation"].map(tokenize, batched=True, remove_columns=["text"])
+dataset = load_dataset("UlrickBL/kpop-entity-specific-content",split="train")
 
-args = TrainingArguments(
-    output_dir=output_dir,
+data_collator = EngramFactsCollator(
+    tokenizer=tokenizer,
+    max_length=2048,
+)
+
+training_args = TrainingArguments(
+    output_dir="./engram-llama",
     per_device_train_batch_size=2,
-    per_device_eval_batch_size=2,
     gradient_accumulation_steps=8,
     learning_rate=2e-4,
     num_train_epochs=1,
-    bf16=torch.cuda.is_available(),
-    logging_steps=50,
-    evaluation_strategy="steps",
-    eval_steps=500,
-    save_steps=500,
-    save_total_limit=2,
+    logging_steps=10,
+    save_steps=1000,
+    fp16=True,
     report_to="none",
+    remove_unused_columns=False,
 )
 
 trainer = Trainer(
     model=model,
-    args=args,
-    train_dataset=train_ds,
-    eval_dataset=eval_ds,
+    args=training_args,
+    train_dataset=dataset,
+    tokenizer=tokenizer,
+    data_collator=data_collator,
 )
 
 trainer.train()
-trainer.save_model(output_dir)
+trainer.save_model("/kaggle/working/")
