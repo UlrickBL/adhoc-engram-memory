@@ -35,27 +35,6 @@ import torch.nn as nn
 from transformers import AutoTokenizer
 from tokenizers import normalizers, Regex 
 
-@dataclass
-class EngramConfig:
-    tokenizer_name_or_path: str = "deepseek-ai/DeepSeek-V3"
-    engram_vocab_size: List[int] = field(default_factory=lambda: [129280*5, 129280*5])
-    max_ngram_size: int = 3
-    n_embed_per_ngram: int = 512
-    n_head_per_ngram: int = 8
-    layer_ids: List[int] = field(default_factory=lambda: [1, 15])
-    pad_id: int = 2
-    seed: int = 0
-    kernel_size: int = 4
-    
-@dataclass
-class BackBoneConfig:
-    hidden_size: int = 1024
-    hc_mult: int = 4
-    vocab_size: int = 129280
-    num_layers: int = 30
-    
-engram_cfg = EngramConfig()
-backbone_config = BackBoneConfig()
 
 class CompressedTokenizer:
     def __init__(
@@ -296,11 +275,18 @@ class NgramHashMapping:
         return np.stack(all_hashes, axis=2)
 
     def hash(self, input_ids):
+        if torch.is_tensor(input_ids):
+            input_ids = input_ids.detach().cpu().numpy()
+    
         input_ids = self.compressed_tokenizer(input_ids)
+    
         hash_ids_for_all_layers = {}
         for layer_id in self.layer_ids:
-            hash_ids_for_all_layers[layer_id] = self._get_ngram_hashes(input_ids, layer_id=layer_id)
+            hash_ids_for_all_layers[layer_id] = self._get_ngram_hashes(
+                input_ids, layer_id=layer_id
+            )
         return hash_ids_for_all_layers
+
 
 class MultiHeadEmbedding(nn.Module):
     def __init__(self, list_of_N: List[int], D: int):
@@ -355,69 +341,36 @@ class Engram(nn.Module):
         self.norm1 = nn.ModuleList([nn.RMSNorm(backbone_config.hidden_size) for _ in range(backbone_config.hc_mult)])
         self.norm2 = nn.ModuleList([nn.RMSNorm(backbone_config.hidden_size) for _ in range(backbone_config.hc_mult)])
     
-    def forward(self,hidden_states,input_ids):
+    def forward(self, hidden_states, input_ids):
         """
-        hidden_states: [B, L, HC_MULT, D]
-        input_ids: [B, L]
+        hidden_states: [B, L, D]
+        input_ids:     [B, L]
+        # REMOVE HC IN HERE FOR NOW
         """
-        hash_input_ids = torch.from_numpy(self.hash_mapping.hash(input_ids)[self.layer_id])
-        embeddings = self.multi_head_embedding(hash_input_ids).flatten(start_dim=-2)
-        gates = []
-        for hc_idx in range(backbone_config.hc_mult):
-            key = self.key_projs[hc_idx](embeddings)
-            normed_key = self.norm1[hc_idx](key)
-            query = hidden_states[:,:,hc_idx,:]
-            normed_query = self.norm2[hc_idx](query)
-            gate = (normed_key * normed_query).sum(dim=-1) / math.sqrt(backbone_config.hidden_size)
-            gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
-            gate = gate.sigmoid().unsqueeze(-1)
-            gates.append(gate)
-        gates = torch.stack(gates,dim=2)
-        value = gates * self.value_proj(embeddings).unsqueeze(2)
-        output = value + self.short_conv(value)
-        return output 
-
-class TransformerBlock(nn.Module):
-    def __init__(self,layer_id):
-        super().__init__()
-        self.attn = lambda x:x
-        self.moe  = lambda x:x
-        self.engram = None
-        if layer_id in engram_cfg.layer_ids:
-            self.engram = Engram(layer_id=layer_id)
     
-    def forward(self,input_ids,hidden_states):
-        if self.engram is not None:
-            hidden_states = self.engram(hidden_states=hidden_states,input_ids=input_ids) + hidden_states
-        hidden_states = self.attn(hidden_states) + hidden_states
-        hidden_states = self.moe(hidden_states) + hidden_states
-        return hidden_states
-
-if __name__ == '__main__':
-    LLM = [
-        nn.Embedding(backbone_config.vocab_size,backbone_config.hidden_size),
-        *[TransformerBlock(layer_id=layer_id) for layer_id in range(backbone_config.num_layers)],
-        nn.Linear(backbone_config.hidden_size, backbone_config.vocab_size)
-    ]
-
-    text = "Only Alexander the Great could tame the horse Bucephalus."
-    tokenizer = AutoTokenizer.from_pretrained(engram_cfg.tokenizer_name_or_path,trust_remote_code=True)
-    input_ids = tokenizer(text,return_tensors='pt').input_ids
-
-    B,L = input_ids.shape
-
-    for idx, layer in enumerate(LLM):
-        if idx == 0:
-            hidden_states = LLM[0](input_ids)
-            ## mock hyper-connection
-            hidden_states = hidden_states.unsqueeze(2).expand(-1, -1, backbone_config.hc_mult, -1)      
-        elif idx == len(LLM)-1:
-            ## mock hyper-connection
-            hidden_states = hidden_states[:,:,0,:] 
-            output = layer(hidden_states)
-        else:
-            hidden_states = layer(input_ids=input_ids,hidden_states=hidden_states)
-
-    print("✅ Forward Complete!")
-    print(f"{input_ids.shape=}\n{output.shape=}")
-            
+        device = hidden_states.device
+    
+        hash_ids = self.hash_mapping.hash(input_ids)
+        hash_input_ids = torch.from_numpy(
+            hash_ids[self.layer_id]
+        ).to(device)
+    
+        embeddings = self.multi_head_embedding(hash_input_ids)
+        embeddings = embeddings.flatten(start_dim=-2)  # [B, L, E]
+    
+        key = self.key_projs[0](embeddings)             # [B, L, D]
+        key = self.norm1[0](key)
+    
+        query = self.norm2[0](hidden_states)            # [B, L, D]
+    
+        gate = (key * query).sum(dim=-1) / math.sqrt(hidden_states.size(-1))
+        gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
+        gate = gate.sigmoid().unsqueeze(-1)              # [B, L, 1]
+    
+        value = gate * self.value_proj(embeddings)       # [B, L, D]
+    
+        value = value.unsqueeze(2)                       # [B, L, 1, D]
+        value = value + self.short_conv(value)
+        value = value.squeeze(2)
+    
+        return value
